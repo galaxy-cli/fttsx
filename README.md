@@ -1,63 +1,65 @@
-# ftts
+# fttsx
 
-A minimalist CLI text-to-speech wrapper around Festival (`text2wave`) that reads from files, strings, the clipboard, or `stdin` with natural clause, sentence, and paragraph pacing.
+A single-file CLI text-to-speech wrapper around Festival (`text2wave`) that reads from files, strings, the clipboard, or `stdin` with natural clause, sentence, and paragraph pacing. Supports low-latency streaming via `aplay` by default and seekable/pausable MP3 playback via `lame` and `mpv` with `-m`.
 
 ### Prerequisites
 
-- **festival** (provides `text2wave`): Core speech synthesis engine
-- **aplay** (`alsa-utils`): Default sentence-by-sentence playback engine
-- **xsel**: Required for clipboard input (`-c` / `--clipboard`)
+- **festival** (`text2wave`): Core speech synthesis engine
+- **python3**: Runs the `fttsx` CLI script
+- **aplay** (`alsa-utils`): Default streaming playback engine
+- **lame** and **mpv**: Required for `-m` MP3 encoding and interactive playback (`ffmpeg` is optional for cleaner MP3 concatenation)
+- **xsel**: Required for clipboard input (`-c`)
 
-You do not need to install everything up front—`ftts` checks the dependencies needed for the mode you run and offers to install missing packages via `apt` when prompted. To install all dependencies ahead of time:
+To install core dependencies on Debian/Ubuntu:
 
 ```bash
-sudo apt update && sudo apt install festival alsa-utils xsel
+sudo apt update && sudo apt install festival python3 alsa-utils lame mpv xsel
 ```
 
 ### Installation
 
-Give the script execution permissions and place it in a directory on your `PATH`:
+Save the `fttsx` script, mark it executable, and place it in a directory on your `PATH`:
 
 ```bash
-chmod +x ftts
-mv ftts ~/.local/bin/
+chmod +x fttsx
+mv fttsx ~/.local/bin/fttsx
 ```
 
 ### Usage
 
 ```bash
-ftts -s "Hello world"                  # Speak a quoted string
-ftts --say="Hello world"               # Long option with '=' syntax
-ftts -f notes.txt                      # Speak a plaintext file
-ftts -c                                # Speak current clipboard text
-echo "Hello from pipe" | ftts          # Read from stdin when piped
-ftts -c -m                             # Synthesize, then play via mpv
+fttsx -t "Hello world"                 # Speak a quoted text string (streams via aplay)
+fttsx -f notes.txt                     # Speak a plaintext file (streams via aplay)
+fttsx -c                               # Speak current clipboard text (streams via aplay)
+echo "Hello from pipe" | fttsx         # Read from stdin when piped
+fttsx -f notes.txt -m                  # Encode to MP3 and play interactively in mpv
+fttsx -t "Slower speech" --stretch 0.8 # Adjust Festival Duration_Stretch (default: 0.6)
 ```
 
 > [!TIP]
-> **Reading PDFs or Rich Documents:** PDFs are not read natively by `-f`. You can extract text to `stdin` with a tool like `pdftotext` (`pdftotext doc.pdf - | ftts`) or copy text to the clipboard and run `ftts -c`.
+> **Reading PDFs or Rich Documents:** PDFs are not read natively by `-f`. You can extract text to `stdin` with a tool like `pdftotext` (`pdftotext doc.pdf - | fttsx`) or copy text to the clipboard and run `fttsx -c`.
 
 ### Pacing & Pauses
 
-Instead of breaking blindly at a fixed character count, `ftts` splits text along natural boundaries and inserts brief silence pauses into the audio stream:
+Instead of breaking blindly at a fixed character count, `fttsx` sanitizes text and splits along natural boundaries:
 
-- **Clause breaks (`~90 ms`):** Light breath on commas, semicolons, colons, or dashes in longer chunks.
-- **Sentence/chunk breaks (`~180 ms`):** Clear pause at sentence endings while avoiding false splits on decimals like `3.14`.
-- **Paragraph & divider breaks (`~420 ms` in MP3/`mpv` mode, `+220 ms` extra beat in `aplay` mode):** Longer pause across blank lines or horizontal rules (`---`, `===`, `***`).
+- **Clause breaks (`~90 ms`):** Light pause on commas, semicolons, colons, or dashes once chunks reach the soft threshold.
+- **Sentence/chunk breaks (`~180 ms`):** Pause at sentence endings (`.`, `!`, `?`) while avoiding false splits on decimals like `3.14`.
+- **Paragraph & divider breaks (`~420 ms`):** Longer pause across blank lines or horizontal rules (`---`, `===`, `***`).
 
-### Default Playback vs. `-m` (`mpv`)
+### Streaming (`aplay`) vs. MP3 Mode (`-m` + `mpv`)
 
-- **Default (`aplay`):** Synthesizes and plays chunks one by one with low startup latency. If a chunk fails synthesis, `ftts` logs a warning and skips that chunk without aborting the run.
-- **Clipboard, string, or `stdin` input:** Builds a slug from the opening words plus a timestamp—for example, `~/Documents/the-quick-brown-fox_20260607-153012.mp3`.
-
-If a target filename already exists, `ftts` appends `_2`, `_3`, and so on rather than overwriting existing files.
+- **Default (`aplay`):** Synthesizes chunks, applies short WAV fade-in/fade-out edges to avoid clicks, plays silence pauses matching detected WAV sample rates, and streams chunks one by one with low startup latency.
+- **MP3 mode (`-m`):** Encodes synthesized WAV chunks to mono MP3 via `lame`, merges them into a temporary MP3 file (`output.mp3`) using `ffmpeg` when available (falling back to concatenation), and plays through `mpv` with terminal controls (`Space` to pause, `Left`/`Right` to seek back/forward, `q` to quit). Temporary files are cleaned up automatically on exit or `Ctrl+C`.
 
 ### Options
 
 | Option | Argument | Description |
 | :--- | :---: | :--- |
-| `-c, --clipboard` | None | Read text from the system clipboard |
-| `-f, --file=FILE` | `FILE` | Read text from a plaintext file |
-| `-s, --say=TEXT` | `TEXT` | Speak a quoted text string |
-| `-h, --help` | None | Display help message and exit |
-| `-v, --version` | None | Output version information and exit |
+| `-c` | None | Read text from the system clipboard (`xsel`) |
+| `-f` | `FILE` | Read text from a plaintext file |
+| `-t` | `TEXT` | Speak a quoted text string |
+| `-m` | None | Encode to MP3 via `lame` and play in `mpv` (default: stream via `aplay`) |
+| `--stretch` | `RATE` | Set Festival `Duration_Stretch` (default: `0.6`) |
+| `--version` | None | Display version information and exit |
+| `--help` | None | Display help message and exit |

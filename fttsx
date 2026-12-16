@@ -1,0 +1,411 @@
+#!/usr/bin/env python3
+"""fttsx: Single-file Festival TTS CLI supporting live streaming (aplay) and interactive MP3 playback (lame + mpv)."""
+
+import argparse
+import os
+import re
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import wave
+from pathlib import Path
+
+VERSION = "5.2.0"
+DEFAULT_STRETCH = 0.6
+SOFT_MAX = 160
+HARD_MAX = 260
+PAUSE_MS = {"<CLAUSE>": 90, "<SENT>": 180, "<PARA>": 420}
+
+_active_procs: list[subprocess.Popen] = []
+_interrupted = False
+
+
+def _stop_proc(proc: subprocess.Popen | None) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=1.0)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        try:
+            proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def _cleanup_active() -> None:
+    while _active_procs:
+        _stop_proc(_active_procs.pop())
+
+
+def _handle_signal(signum: int, frame: object) -> None:
+    global _interrupted
+    _interrupted = True
+    _cleanup_active()
+    raise KeyboardInterrupt()
+
+
+def run_cmd(
+    args: list[str],
+    *,
+    input_text: str | None = None,
+    capture: bool = False,
+    interactive_tty: bool = False,
+) -> subprocess.CompletedProcess[str] | int:
+    if _interrupted:
+        raise KeyboardInterrupt()
+
+    tty_fd = None
+    stdin_target: int | object | None = subprocess.PIPE if input_text is not None else None
+    stdout_target: int | None = subprocess.PIPE if capture else subprocess.DEVNULL
+    stderr_target: int | None = subprocess.PIPE if capture else subprocess.DEVNULL
+
+    if interactive_tty:
+        stdout_target = None
+        stderr_target = None
+        try:
+            tty_fd = os.open("/dev/tty", os.O_RDONLY)
+            stdin_target = tty_fd
+        except OSError:
+            stdin_target = None
+
+    try:
+        proc = subprocess.Popen(
+            args,
+            stdin=stdin_target,
+            stdout=stdout_target,
+            stderr=stderr_target,
+            text=True,
+        )
+    finally:
+        if tty_fd is not None:
+            os.close(tty_fd)
+
+    _active_procs.append(proc)
+    try:
+        out, err = proc.communicate(input=input_text)
+    except KeyboardInterrupt:
+        _stop_proc(proc)
+        raise
+    finally:
+        if proc in _active_procs:
+            _active_procs.remove(proc)
+
+    if capture:
+        return subprocess.CompletedProcess(args, proc.returncode, out, err)
+    return proc.returncode
+
+
+def check_tools(mp3_mode: bool, need_clipboard: bool) -> None:
+    required = ["text2wave", "python3"]
+    required.append("lame" if mp3_mode else "aplay")
+    if mp3_mode:
+        required.append("mpv")
+    if need_clipboard:
+        required.append("xsel")
+
+    missing = [cmd for cmd in required if shutil.which(cmd) is None]
+    if missing:
+        raise RuntimeError(f"missing required tools: {', '.join(missing)}")
+
+
+def load_input(source: str, file_path: str | None, text_arg: str | None) -> str:
+    if source == "clipboard":
+        res = run_cmd(["xsel", "-b"], capture=True)
+        assert isinstance(res, subprocess.CompletedProcess)
+        if res.returncode != 0:
+            raise ValueError("failed to read clipboard via xsel")
+        text = res.stdout
+    elif source == "file":
+        if not file_path:
+            raise ValueError("file path is required")
+        path = Path(file_path)
+        if not path.is_file():
+            raise ValueError(f"{file_path}: cannot read file")
+        if path.suffix.lower() == ".pdf":
+            raise ValueError(f"{file_path}: PDFs not supported natively (pipe via pdftotext instead)")
+        try:
+            with path.open("rb") as f:
+                if b"\x00" in f.read(4096):
+                    raise ValueError(f"{file_path}: binary file not supported")
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            raise ValueError(f"{file_path}: cannot read file ({exc})") from exc
+    elif source == "string":
+        text = text_arg or ""
+    elif source == "stdin":
+        text = sys.stdin.read()
+    else:
+        raise ValueError(f"unknown input source: {source}")
+
+    if not text.strip():
+        raise ValueError("input text is empty")
+    return text
+
+
+def sanitize_text(raw: str) -> str:
+    ascii_text = raw.encode("ascii", errors="ignore").decode("ascii")
+    ascii_text = re.sub(r"[`~@#$%^&*_=+\\|<>{}\[\]]", " ", ascii_text)
+    ascii_text = re.sub(r"([!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~])\1+", r"\1 ", ascii_text)
+    return ascii_text
+
+
+def chunk_text(raw: str):
+    cleaned = sanitize_text(raw)
+    buf: list[str] = []
+
+    def flush(tag: str = ""):
+        nonlocal buf
+        text = re.sub(r"\s+", " ", " ".join(buf)).strip()
+        if text:
+            yield ("TEXT", text)
+            if tag:
+                yield ("PAUSE", PAUSE_MS[tag])
+        buf = []
+
+    for raw_line in cleaned.splitlines():
+        line = raw_line.strip()
+        if not line:
+            yield from flush("<PARA>")
+            continue
+        for tok in line.split():
+            if re.fullmatch(r"[-=*_]{3,}", tok):
+                yield from flush("<PARA>")
+                continue
+            buf.append(tok)
+            cur = " ".join(buf)
+            is_decimal = bool(re.fullmatch(r"[0-9]+\.[0-9]+", tok))
+            ends_sent = (not is_decimal) and bool(re.search(r"[.!?][\"')\]]*$", tok))
+            ends_clause = bool(re.search(r"[,;:—-]$", tok))
+            if ends_sent and len(cur) >= 20:
+                yield from flush("<SENT>")
+            elif ends_clause and len(cur) >= SOFT_MAX:
+                yield from flush("<CLAUSE>")
+            elif len(cur) >= HARD_MAX:
+                yield from flush("<SENT>")
+
+    yield from flush("")
+
+
+def fade_wav(src: Path, dst: Path, fade_in_ms: float = 10.0, fade_out_ms: float = 15.0) -> None:
+    with wave.open(str(src), "rb") as r:
+        params = r.getparams()
+        nframes = r.getnframes()
+        frames = r.readframes(nframes)
+
+    if params.sampwidth == 2 and params.nchannels == 1 and nframes > 0:
+        samples = list(struct.unpack("<" + "h" * nframes, frames))
+        fi = min(int(params.framerate * (fade_in_ms / 1000.0)), nframes // 2)
+        fo = min(int(params.framerate * (fade_out_ms / 1000.0)), nframes // 2)
+        for i in range(fi):
+            samples[i] = int(samples[i] * (i / max(fi, 1)))
+        for i in range(fo):
+            idx = nframes - 1 - i
+            samples[idx] = int(samples[idx] * (i / max(fo, 1)))
+        frames = struct.pack("<" + "h" * nframes, *samples)
+
+    with wave.open(str(dst), "wb") as w:
+        w.setparams(params)
+        w.writeframes(frames)
+
+
+def synth_one(text: str, out_wav: Path, stretch: float) -> bool:
+    raw_wav = out_wav.with_suffix(".raw.wav")
+    completed = False
+    try:
+        rc = run_cmd(
+            ["text2wave", "-eval", f"(Parameter.set 'Duration_Stretch {stretch})", "-o", str(raw_wav)],
+            input_text=text + "\n",
+        )
+        assert isinstance(rc, int)
+        if rc != 0 or not raw_wav.exists() or raw_wav.stat().st_size == 0:
+            return False
+        fade_wav(raw_wav, out_wav)
+        completed = out_wav.exists() and out_wav.stat().st_size > 0
+        return completed
+    except KeyboardInterrupt:
+        out_wav.unlink(missing_ok=True)
+        raise
+    finally:
+        raw_wav.unlink(missing_ok=True)
+        if not completed:
+            out_wav.unlink(missing_ok=True)
+
+
+def synth_with_fallback(text: str, base_path: Path, stretch: float) -> list[Path]:
+    if synth_one(text, base_path, stretch):
+        return [base_path]
+
+    results: list[Path] = []
+    sub_parts = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if re.search(r"[A-Za-z0-9]", s)]
+    for idx, part in enumerate(sub_parts):
+        sub_wav = base_path.with_name(f"{base_path.stem}_sub{idx}.wav")
+        if synth_one(part, sub_wav, stretch):
+            results.append(sub_wav)
+        else:
+            print("fttsx: warning: skipped problematic segment", file=sys.stderr)
+    return results
+
+
+def play_silence(ms: int, rate: int, raw_sil: Path) -> None:
+    nbytes = (rate * ms * 2) // 1000
+    if nbytes <= 0:
+        return
+    raw_sil.write_bytes(b"\x00" * nbytes)
+    run_cmd(["aplay", "-q", "-t", "raw", "-f", "S16_LE", "-r", str(rate), "-c", "1", str(raw_sil)])
+
+
+def wav_rate(wav_path: Path, default_rate: int) -> int:
+    try:
+        with wave.open(str(wav_path), "rb") as w:
+            rate = w.getframerate()
+            return rate if rate > 0 else default_rate
+    except wave.Error:
+        return default_rate
+
+
+def stream_playback(raw_text: str, work_dir: Path, stretch: float) -> int:
+    silence_raw = work_dir / "silence.raw"
+    sample_rate = 16000
+    produced_any = False
+    seq = 0
+
+    for kind, val in chunk_text(raw_text):
+        if kind == "PAUSE":
+            if produced_any and isinstance(val, int) and val > 0:
+                play_silence(val, sample_rate, silence_raw)
+            continue
+
+        wav_path = work_dir / f"seg_{seq:04d}.wav"
+        seq += 1
+        for generated in synth_with_fallback(str(val), wav_path, stretch):
+            produced_any = True
+            sample_rate = wav_rate(generated, sample_rate)
+            run_cmd(["aplay", "-q", str(generated)])
+            generated.unlink(missing_ok=True)
+
+    return 0 if produced_any else 1
+
+
+def mp3_playback(raw_text: str, work_dir: Path, stretch: float) -> int:
+    print("fttsx: encoding MP3 chunks...", file=sys.stderr)
+    mp3_parts: list[Path] = []
+    seq = 0
+    idx = 0
+
+    for kind, val in chunk_text(raw_text):
+        if kind != "TEXT":
+            continue
+        wav_path = work_dir / f"seg_{seq:04d}.wav"
+        seq += 1
+        for generated in synth_with_fallback(str(val), wav_path, stretch):
+            part_mp3 = work_dir / f"part_{idx:04d}.mp3"
+            idx += 1
+            rc = run_cmd(["lame", "--quiet", "-m", "m", "-b", "64", str(generated), str(part_mp3)])
+            generated.unlink(missing_ok=True)
+            if rc == 0 and part_mp3.exists() and part_mp3.stat().st_size > 0:
+                mp3_parts.append(part_mp3)
+
+    if not mp3_parts:
+        raise RuntimeError("no audio chunks were generated")
+
+    print("fttsx: merging into a single MP3...", file=sys.stderr)
+    merged_mp3 = work_dir / "output.mp3"
+    if shutil.which("ffmpeg") is not None:
+        concat_list = work_dir / "concat.txt"
+        lines = [f"file '{str(p).replace(chr(39), r'\x27')}'" for p in mp3_parts]
+        concat_list.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        rc = run_cmd([
+            "ffmpeg", "-loglevel", "error", "-y",
+            "-f", "concat", "-safe", "0", "-i", str(concat_list),
+            "-c:a", "libmp3lame", "-b:a", "64k", "-ac", "1", str(merged_mp3),
+        ])
+        if rc != 0:
+            merged_mp3.write_bytes(b"".join(p.read_bytes() for p in mp3_parts))
+    else:
+        merged_mp3.write_bytes(b"".join(p.read_bytes() for p in mp3_parts))
+
+    if not merged_mp3.exists() or merged_mp3.stat().st_size == 0:
+        raise RuntimeError("failed to produce merged MP3")
+
+    print("fttsx: playing via mpv (Space: pause, Left/Right: seek, q: quit)...", file=sys.stderr)
+    run_cmd(["mpv", "--no-video", "--terminal=yes", str(merged_mp3)], interactive_tty=True)
+    return 0
+
+
+class CleanHelpFormatter(argparse.RawDescriptionHelpFormatter):
+    def __init__(self, prog: str) -> None:
+        super().__init__(prog, max_help_position=22, width=80)
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="fttsx",
+        usage="fttsx [-c | -f FILE | -t TEXT] [-m] [--stretch RATE]",
+        description="Speak text via Festival (streams via aplay by default, or plays MP3 via mpv).",
+        epilog=(
+            "examples:\n"
+            "  fttsx -c                 speak clipboard (streaming)\n"
+            "  fttsx -f notes.txt -m    speak file as seekable MP3\n"
+            "  fttsx -t \"Hello world\"   speak text string\n"
+            "  cat notes.txt | fttsx    speak piped stdin"
+        ),
+        formatter_class=CleanHelpFormatter,
+        add_help=False,
+    )
+
+    input_group = parser.add_argument_group("input (defaults to stdin when piped)")
+    src = input_group.add_mutually_exclusive_group()
+    src.add_argument("-c", action="store_true", dest="clipboard", help="read from clipboard")
+    src.add_argument("-f", metavar="FILE", dest="file_path", help="read from plaintext file")
+    src.add_argument("-t", metavar="TEXT", dest="text_arg", help="speak quoted text")
+
+    opt_group = parser.add_argument_group("options")
+    opt_group.add_argument("-m", action="store_true", dest="mp3", help="encode to MP3 and play in mpv (allows pause/seek)")
+    opt_group.add_argument("--stretch", metavar="RATE", type=float, default=DEFAULT_STRETCH, help=f"speech duration stretch (default: {DEFAULT_STRETCH})")
+    opt_group.add_argument("--version", action="version", version=f"%(prog)s {VERSION}", help="show version")
+    opt_group.add_argument("--help", action="help", help="show this help")
+
+    args = parser.parse_args(argv)
+    if args.clipboard:
+        args.source = "clipboard"
+    elif args.file_path is not None:
+        args.source = "file"
+    elif args.text_arg is not None:
+        args.source = "string"
+    elif not sys.stdin.isatty():
+        args.source = "stdin"
+    else:
+        parser.error("no input specified (use -c, -f, -t, or pipe stdin; see --help)")
+
+    return args
+
+
+def main(argv: list[str] | None = None) -> int:
+    signal.signal(signal.SIGTERM, _handle_signal)
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+
+    try:
+        check_tools(mp3_mode=args.mp3, need_clipboard=(args.source == "clipboard"))
+        raw_text = load_input(args.source, args.file_path, args.text_arg)
+        with tempfile.TemporaryDirectory(prefix="fttsx_") as tmp:
+            work_dir = Path(tmp)
+            if args.mp3:
+                return mp3_playback(raw_text, work_dir, args.stretch)
+            return stream_playback(raw_text, work_dir, args.stretch)
+    except KeyboardInterrupt:
+        _cleanup_active()
+        print("\n[Speech Interrupted]", file=sys.stderr)
+        return 130
+    except (ValueError, RuntimeError) as exc:
+        _cleanup_active()
+        print(f"fttsx: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
