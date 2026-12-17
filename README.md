@@ -33,7 +33,7 @@ fttsx -f notes.txt                     # Speak a plaintext file (streams via apl
 fttsx -c                               # Speak current clipboard text (streams via aplay)
 echo "Hello from pipe" | fttsx         # Read from stdin when piped
 fttsx -f notes.txt -m                  # Encode to MP3 and play interactively in mpv
-fttsx -t "Slower speech" --stretch 0.8 # Adjust Festival Duration_Stretch (default: 0.6)
+fttsx -t "Slower speech" --stretch 0.6 # Adjust Festival Duration_Stretch (default: 0.7)
 ```
 
 > [!TIP]

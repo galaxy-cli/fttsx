@@ -13,11 +13,17 @@ import tempfile
 import wave
 from pathlib import Path
 
-VERSION = "5.2.0"
-DEFAULT_STRETCH = 0.6
-SOFT_MAX = 160
-HARD_MAX = 260
-PAUSE_MS = {"<CLAUSE>": 90, "<SENT>": 180, "<PARA>": 420}
+VERSION = "5.11.0"
+DEFAULT_STRETCH = 0.7
+SOFT_MAX = 180
+HARD_MAX = 280
+SENT_MIN_LEN = 12
+PAUSE_MS = {"<CLAUSE>": 0, "<SENT>": 20, "<PARA>": 80}
+
+ABBREVIATIONS = {
+    "mr.", "mrs.", "ms.", "dr.", "prof.", "sr.", "jr.", "st.",
+    "vs.", "etc.", "fig.", "eq.", "no.", "vol.", "ch.", "sec.",
+}
 
 _active_procs: list[subprocess.Popen] = []
 _interrupted = False
@@ -148,50 +154,90 @@ def load_input(source: str, file_path: str | None, text_arg: str | None) -> str:
 
 
 def sanitize_text(raw: str) -> str:
-    ascii_text = raw.encode("ascii", errors="ignore").decode("ascii")
+    normalized = raw.replace("\u201c", '"').replace("\u201d", '"')
+    normalized = re.sub(r'"([^"\n]+?)"', r" quote, \1, end quote ", normalized)
+    normalized = normalized.replace('"', " quote ")
+
+    ascii_text = normalized.encode("ascii", errors="ignore").decode("ascii")
     ascii_text = re.sub(r"[`~@#$%^&*_=+\\|<>{}\[\]]", " ", ascii_text)
     ascii_text = re.sub(r"([!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~])\1+", r"\1 ", ascii_text)
     return ascii_text
 
 
+def _is_abbreviation_or_initial(tok: str) -> bool:
+    low = tok.lower().strip("\"'()[]")
+    if low in ABBREVIATIONS:
+        return True
+    if re.fullmatch(r"[a-z]\.", low):
+        return True
+    if re.fullmatch(r"([a-z]\.){2,}", low):
+        return True
+    return False
+
+
 def chunk_text(raw: str):
     cleaned = sanitize_text(raw)
-    buf: list[str] = []
+    para_buf: list[str] = []
+    spoken_since_para = False
 
-    def flush(tag: str = ""):
-        nonlocal buf
-        text = re.sub(r"\s+", " ", " ".join(buf)).strip()
-        if text:
-            yield ("TEXT", text)
-            if tag:
-                yield ("PAUSE", PAUSE_MS[tag])
-        buf = []
+    def flush_paragraph():
+        nonlocal para_buf, spoken_since_para
+        para_str = re.sub(r"\s+", " ", " ".join(para_buf)).strip()
+        para_buf = []
+        if not para_str:
+            return
+
+        s_buf: list[str] = []
+        for tok in para_str.split():
+            s_buf.append(tok)
+            cur = " ".join(s_buf)
+            is_decimal = bool(re.fullmatch(r"[0-9]+\.[0-9]+", tok))
+            is_ellipsis = bool(re.fullmatch(r"\.{2,}", tok))
+            is_abbrev = _is_abbreviation_or_initial(tok)
+            ends_sent = (
+                not is_decimal
+                and not is_ellipsis
+                and not is_abbrev
+                and bool(re.search(r"[.!?][\"')\]]*$", tok))
+            )
+            if (ends_sent and len(cur) >= SENT_MIN_LEN) or len(cur) >= HARD_MAX:
+                sent = cur.strip()
+                s_buf = []
+                if sent:
+                    spoken_since_para = True
+                    yield ("TEXT", sent)
+                    if PAUSE_MS["<SENT>"] > 0:
+                        yield ("PAUSE", PAUSE_MS["<SENT>"])
+
+        tail = " ".join(s_buf).strip()
+        if tail:
+            spoken_since_para = True
+            yield ("TEXT", tail)
+
+    def emit_para_pause():
+        nonlocal spoken_since_para
+        ms = PAUSE_MS.get("<PARA>", 0)
+        if not spoken_since_para or ms <= 0:
+            return
+        spoken_since_para = False
+        yield ("PAUSE", ms)
 
     for raw_line in cleaned.splitlines():
         line = raw_line.strip()
         if not line:
-            yield from flush("<PARA>")
+            yield from flush_paragraph()
+            yield from emit_para_pause()
             continue
-        for tok in line.split():
-            if re.fullmatch(r"[-=*_]{3,}", tok):
-                yield from flush("<PARA>")
-                continue
-            buf.append(tok)
-            cur = " ".join(buf)
-            is_decimal = bool(re.fullmatch(r"[0-9]+\.[0-9]+", tok))
-            ends_sent = (not is_decimal) and bool(re.search(r"[.!?][\"')\]]*$", tok))
-            ends_clause = bool(re.search(r"[,;:—-]$", tok))
-            if ends_sent and len(cur) >= 20:
-                yield from flush("<SENT>")
-            elif ends_clause and len(cur) >= SOFT_MAX:
-                yield from flush("<CLAUSE>")
-            elif len(cur) >= HARD_MAX:
-                yield from flush("<SENT>")
+        if re.fullmatch(r"[-=*_]{3,}", line):
+            yield from flush_paragraph()
+            yield from emit_para_pause()
+            continue
+        para_buf.append(line)
 
-    yield from flush("")
+    yield from flush_paragraph()
 
 
-def fade_wav(src: Path, dst: Path, fade_in_ms: float = 10.0, fade_out_ms: float = 15.0) -> None:
+def fade_wav(src: Path, dst: Path, fade_in_ms: float = 5.0, fade_out_ms: float = 6.0) -> None:
     with wave.open(str(src), "rb") as r:
         params = r.getparams()
         nframes = r.getnframes()
@@ -213,12 +259,24 @@ def fade_wav(src: Path, dst: Path, fade_in_ms: float = 10.0, fade_out_ms: float 
         w.writeframes(frames)
 
 
+def make_silence_wav(ms: int, rate: int, dst: Path) -> bool:
+    nframes = int(rate * (ms / 1000.0))
+    if nframes <= 0:
+        return False
+    with wave.open(str(dst), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(b"\x00" * (nframes * 2))
+    return dst.exists() and dst.stat().st_size > 0
+
+
 def synth_one(text: str, out_wav: Path, stretch: float) -> bool:
     raw_wav = out_wav.with_suffix(".raw.wav")
     completed = False
     try:
         rc = run_cmd(
-            ["text2wave", "-eval", f"(Parameter.set 'Duration_Stretch {stretch})", "-o", str(raw_wav)],
+            ["text2wave", "-eval", f"(Parameter.set 'Duration_Stretch {stretch:.4f})", "-o", str(raw_wav)],
             input_text=text + "\n",
         )
         assert isinstance(rc, int)
@@ -268,7 +326,7 @@ def wav_rate(wav_path: Path, default_rate: int) -> int:
         return default_rate
 
 
-def stream_playback(raw_text: str, work_dir: Path, stretch: float) -> int:
+def stream_playback(raw_text: str, work_dir: Path, stretch: float, debug: bool = False) -> int:
     silence_raw = work_dir / "silence.raw"
     sample_rate = 16000
     produced_any = False
@@ -280,9 +338,13 @@ def stream_playback(raw_text: str, work_dir: Path, stretch: float) -> int:
                 play_silence(val, sample_rate, silence_raw)
             continue
 
+        seg_text = str(val)
+        if debug:
+            print(f"[stretch={stretch:.2f}] {seg_text}", file=sys.stderr)
+
         wav_path = work_dir / f"seg_{seq:04d}.wav"
         seq += 1
-        for generated in synth_with_fallback(str(val), wav_path, stretch):
+        for generated in synth_with_fallback(seg_text, wav_path, stretch):
             produced_any = True
             sample_rate = wav_rate(generated, sample_rate)
             run_cmd(["aplay", "-q", str(generated)])
@@ -291,18 +353,34 @@ def stream_playback(raw_text: str, work_dir: Path, stretch: float) -> int:
     return 0 if produced_any else 1
 
 
-def mp3_playback(raw_text: str, work_dir: Path, stretch: float) -> int:
+def mp3_playback(raw_text: str, work_dir: Path, stretch: float, debug: bool = False) -> int:
     print("fttsx: encoding MP3 chunks...", file=sys.stderr)
     mp3_parts: list[Path] = []
+    sample_rate = 16000
     seq = 0
     idx = 0
 
     for kind, val in chunk_text(raw_text):
-        if kind != "TEXT":
+        if kind == "PAUSE":
+            if mp3_parts and isinstance(val, int) and val > 0:
+                sil_wav = work_dir / f"sil_{idx:04d}.wav"
+                sil_mp3 = work_dir / f"part_{idx:04d}.mp3"
+                idx += 1
+                if make_silence_wav(val, sample_rate, sil_wav):
+                    rc = run_cmd(["lame", "--quiet", "-m", "m", "-b", "64", str(sil_wav), str(sil_mp3)])
+                    sil_wav.unlink(missing_ok=True)
+                    if rc == 0 and sil_mp3.exists() and sil_mp3.stat().st_size > 0:
+                        mp3_parts.append(sil_mp3)
             continue
+
+        seg_text = str(val)
+        if debug:
+            print(f"[stretch={stretch:.2f}] {seg_text}", file=sys.stderr)
+
         wav_path = work_dir / f"seg_{seq:04d}.wav"
         seq += 1
-        for generated in synth_with_fallback(str(val), wav_path, stretch):
+        for generated in synth_with_fallback(seg_text, wav_path, stretch):
+            sample_rate = wav_rate(generated, sample_rate)
             part_mp3 = work_dir / f"part_{idx:04d}.mp3"
             idx += 1
             rc = run_cmd(["lame", "--quiet", "-m", "m", "-b", "64", str(generated), str(part_mp3)])
@@ -345,7 +423,7 @@ class CleanHelpFormatter(argparse.RawDescriptionHelpFormatter):
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="fttsx",
-        usage="fttsx [-c | -f FILE | -t TEXT] [-m] [--stretch RATE]",
+        usage="fttsx [-c | -f FILE | -t TEXT] [-m] [--stretch RATE] [--debug]",
         description="Speak text via Festival (streams via aplay by default, or plays MP3 via mpv).",
         epilog=(
             "examples:\n"
@@ -367,6 +445,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     opt_group = parser.add_argument_group("options")
     opt_group.add_argument("-m", action="store_true", dest="mp3", help="encode to MP3 and play in mpv (allows pause/seek)")
     opt_group.add_argument("--stretch", metavar="RATE", type=float, default=DEFAULT_STRETCH, help=f"speech duration stretch (default: {DEFAULT_STRETCH})")
+    opt_group.add_argument("--debug", action="store_true", dest="debug", help="print each chunk and stretch rate to stderr")
     opt_group.add_argument("--version", action="version", version=f"%(prog)s {VERSION}", help="show version")
     opt_group.add_argument("--help", action="help", help="show this help")
 
@@ -395,8 +474,8 @@ def main(argv: list[str] | None = None) -> int:
         with tempfile.TemporaryDirectory(prefix="fttsx_") as tmp:
             work_dir = Path(tmp)
             if args.mp3:
-                return mp3_playback(raw_text, work_dir, args.stretch)
-            return stream_playback(raw_text, work_dir, args.stretch)
+                return mp3_playback(raw_text, work_dir, args.stretch, debug=args.debug)
+            return stream_playback(raw_text, work_dir, args.stretch, debug=args.debug)
     except KeyboardInterrupt:
         _cleanup_active()
         print("\n[Speech Interrupted]", file=sys.stderr)
