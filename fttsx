@@ -14,7 +14,7 @@ import wave
 from pathlib import Path
 
 VERSION = "5.11.0"
-DEFAULT_STRETCH = 0.7
+DEFAULT_STRETCH = 0.6
 SOFT_MAX = 180
 HARD_MAX = 280
 SENT_MIN_LEN = 12
@@ -23,6 +23,17 @@ PAUSE_MS = {"<CLAUSE>": 0, "<SENT>": 20, "<PARA>": 80}
 ABBREVIATIONS = {
     "mr.", "mrs.", "ms.", "dr.", "prof.", "sr.", "jr.", "st.",
     "vs.", "etc.", "fig.", "eq.", "no.", "vol.", "ch.", "sec.",
+}
+
+SYMBOL_WORDS = {
+    "%": " percent ",
+    "&": " and ",
+    "@": " at ",
+    "#": " number ",
+    "+": " plus ",
+    "=": " equals ",
+    "~": " about ",
+    "/": " slash ",
 }
 
 _active_procs: list[subprocess.Popen] = []
@@ -157,6 +168,13 @@ def sanitize_text(raw: str) -> str:
     normalized = raw.replace("\u201c", '"').replace("\u201d", '"')
     normalized = re.sub(r'"([^"\n]+?)"', r" quote, \1, end quote ", normalized)
     normalized = normalized.replace('"', " quote ")
+
+    # Convert $50 or $12.50 into "50 dollars" / "12.50 dollars"
+    normalized = re.sub(r"\$(\d+(?:\.\d+)?)", r"\1 dollars", normalized)
+    normalized = normalized.replace("$", " dollars ")
+
+    for sym, word in SYMBOL_WORDS.items():
+        normalized = normalized.replace(sym, word)
 
     ascii_text = normalized.encode("ascii", errors="ignore").decode("ascii")
     ascii_text = re.sub(r"[`~@#$%^&*_=+\\|<>{}\[\]]", " ", ascii_text)
